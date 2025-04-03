@@ -32,16 +32,7 @@ with int_session as (
     a.session_engaged,
     a.engagement_time_msec,
     a.user_first_touch_timestamp,
-    (
-      select
-        as struct
-        a.session_traffic_source_last_click.cross_channel_campaign_id as cross_channel_campaign_id,
-        a.session_traffic_source_last_click.cross_channel_campaign_name as cross_channel_campaign_name,
-        a.session_traffic_source_last_click.cross_channel_default_channel_group as cross_channel_default_channel_group, 
-        a.session_traffic_source_last_click.cross_channel_primary_channel_group as cross_channel_primary_channel_group,
-        a.session_traffic_source_last_click.cross_channel_source as cross_channel_source,
-        a.session_traffic_source_last_click.cross_channel_medium as cross_channel_medium
-    ) as session_traffic_source_last_click
+    a.event_date
   from ${ref('int_event')} a
 )
 , final as (
@@ -50,9 +41,7 @@ with int_session as (
     a.ga_session_key,
     a.ga_session_id,
     a.user_pseudo_id,
-    a.session_traffic_source_last_click,
-    min(datetime(timestamp_seconds(a.ga_session_id), '${constants.REPORTING_TIME_ZONE}')) as session_start_datetime,
-    date(min(datetime(timestamp_seconds(a.ga_session_id), '${constants.REPORTING_TIME_ZONE}'))) as session_start_date,
+    a.event_date as session_start_date,
     max(a.session_engaged) as session_engaged,
     round(sum(a.engagement_time_msec / 1000), 2) as engagement_time_seconds,
     min(datetime(timestamp_seconds(cast(a.user_first_touch_timestamp / 1000000 as int64)), '${constants.REPORTING_TIME_ZONE}')) as user_first_visit_datetime
@@ -62,7 +51,7 @@ with int_session as (
     a.ga_session_key,
     a.ga_session_id,
     a.user_pseudo_id,
-    a.session_traffic_source_last_click
+    a.event_date 
 )
 
 select

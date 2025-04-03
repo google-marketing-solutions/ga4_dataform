@@ -38,28 +38,10 @@ pre_operations {
 
 with staging as (
     select
-        stg_events.* except(collected_traffic_source, event_datetime, session_traffic_source_last_click),
-        datetime(timestamp_seconds(cast(event_timestamp / 1000000 as int64)), '${constants.REPORTING_TIME_ZONE}') as event_datetime, --ga4 property reporting time zone
+        stg_events.*,
         to_base64(md5(concat(user_pseudo_id, stream_id))) as user_key,
         to_base64(md5(concat(user_pseudo_id, stream_id, ga_session_id))) as ga_session_key,
-        (
-        select
-        as struct
-            ${helpers.updatePaidTrafficSource('collected_traffic_source', 'manual_source', 'stg_events', null)} as source,
-            ${helpers.updatePaidTrafficSource('collected_traffic_source', 'manual_medium', 'stg_events', null)} as medium,
-            ${helpers.updatePaidTrafficSource('collected_traffic_source', 'manual_campaign_name', 'stg_events', when(constants.GADS_GET_DATA, 'int_ads_click_campaign.campaign_name', null))} as campaign,
-            collected_traffic_source.manual_campaign_id as manual_campaign_id,
-            collected_traffic_source.manual_campaign_name as manual_campaign_name,
-            collected_traffic_source.manual_source as manual_source,
-            collected_traffic_source.manual_medium as manual_medium,
-            collected_traffic_source.manual_content as manual_content,
-            collected_traffic_source.manual_term as manual_term,
-            collected_traffic_source.gclid,
-            collected_traffic_source.dclid
-        ) as collected_traffic_source,
-        session_traffic_source_last_click
     from ${ref('stg_events')} as stg_events
-    ${when(constants.GADS_GET_DATA, `left join ${constants.INTERMEDIATE_DATASET}.int_ads_click_campaign as int_ads_click_campaign on stg_events.collected_traffic_source.gclid = int_ads_click_campaign.gclid`)}
     where event_date >= event_date_checkpoint
 )
 select

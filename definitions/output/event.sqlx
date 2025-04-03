@@ -23,45 +23,7 @@ config {
   }
 }
 
-with int_event as (
   select
     *
   from
     ${ref('int_event')}
-  order by
-    user_key,
-    event_timestamp desc
-)
-, final as (
-  select
-    a.*,
-    if(coalesce(nullif(a.collected_traffic_source.source, '(direct)'), nullif(a.collected_traffic_source.medium, '(none)'), nullif(a.collected_traffic_source.campaign, '(direct)')) is null,
-    (
-    select
-      array_agg(b.collected_traffic_source)
-    from
-      int_event as b
-    where
-      b.user_key = a.user_key
-      and cast(b.event_timestamp / 1000000 as int64) >= (cast(a.event_timestamp / 1000000 as int64) -
-        case
-          when a.event_name in ('first_visit', 'first_open') then ${constants.AQUISITION_EVENTS_LOOKBACK_WINDOW}
-        else
-        ${constants.ALL_EVENTS_LOOKBACK_WINDOW}
-      end
-        )
-      and cast(b.event_timestamp / 1000000 as int64) <= cast(a.event_timestamp / 1000000 as int64)
-      and coalesce(nullif(b.collected_traffic_source.source, '(direct)'), nullif(b.collected_traffic_source.medium, '(none)'), nullif(b.collected_traffic_source.campaign, '(direct)')) is not null)[safe_offset(0)],
-      a.collected_traffic_source
-    ) as last_non_direct_traffic_source
-  from
-    int_event as a )
-select
-  * except(last_non_direct_traffic_source),
-  (select as struct
-    ifnull(last_non_direct_traffic_source.source, '(direct)') as source,
-    ifnull(last_non_direct_traffic_source.medium, '(none)') as medium,
-    ifnull(last_non_direct_traffic_source.campaign, '(direct)') as campaign
-  ) as last_non_direct_traffic_source
-from
-  final
