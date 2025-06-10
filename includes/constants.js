@@ -15,8 +15,8 @@
  */
 
 const SOURCE_PROJECT = "" /* specify a value here only in case your source data sits in a project other than the default defined in workflow_settings.yaml defaultDatabase variable. You would need to grant the Dataform service account BigQuery Data Viewer and BigQuery Job User access to the dataset. */
-const SOURCE_DATASET = "ga4_source"; /* the database containing the GA4 BigQuery exports */
-const REPORTING_TIME_ZONE = "America/Los_Angeles"; /* replace with your property reporting time zone, this will update the timestamp columns from UTC to your GA4 property timezone (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) */
+const SOURCE_DATASET = "analytics_275373352"; /* the database containing the GA4 BigQuery exports */
+const REPORTING_TIME_ZONE = "Europe/Berlin"; /* replace with your property reporting time zone, this will update the timestamp columns from UTC to your GA4 property timezone (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) */
 const STAGING_DATASET = "ga4_dataform_staging";
 const INTERMEDIATE_DATASET = "ga4_dataform_intermediate";
 const OUTPUT_DATASET = "ga4_dataform_output";
