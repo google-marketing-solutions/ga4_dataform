@@ -1,0 +1,277 @@
+/**
+ * Copyright 2024 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+config {
+  type: "table",
+  schema: constants.OUTPUT_DATASET,
+  description: "Comprehensive 360-degree user profile combining GA4 behavioral data, CRM data, and RFM analysis",
+  tags: ["user_profile", "cdp"],
+  bigquery: {
+    clusterBy: ["unified_user_id", "rfm_segment", "lifecycle_stage"]
+  }
+}
+
+WITH user_base AS (
+  SELECT DISTINCT
+    unified_user_id,
+    user_pseudo_id
+  FROM ${ref('int_user_aggregation')}
+),
+-- Get CRM data (optional, may not match all GA4 users)
+crm_enrichment AS (
+  SELECT
+    user_pseudo_id,
+    user_id AS crm_user_id,
+    email,
+    customer_name,
+    membership_tier,
+    membership_level,
+    customer_since_date,
+    date_of_birth,
+    gender,
+    phone_number,
+    preferred_language,
+    email_opt_in,
+    sms_opt_in,
+    loyalty_points,
+    last_crm_update_timestamp,
+    -- Calculate age from date of birth
+    DATE_DIFF(CURRENT_DATE(), date_of_birth, YEAR) AS age,
+    -- Calculate customer tenure in days
+    DATE_DIFF(CURRENT_DATE(), customer_since_date, DAY) AS customer_tenure_days
+  FROM ${ref('crm_customers')}
+)
+
+SELECT
+  -- Primary Identifiers
+  ub.unified_user_id,
+  ub.user_pseudo_id,
+  crm.crm_user_id,
+  crm.email,
+  crm.customer_name,
+  
+  -- ============================================
+  -- BASIC ATTRIBUTES
+  -- ============================================
+  
+  -- CRM Demographics
+  crm.membership_tier,
+  crm.membership_level,
+  crm.age,
+  crm.gender,
+  crm.preferred_language,
+  crm.customer_since_date,
+  crm.customer_tenure_days,
+  crm.loyalty_points,
+  crm.email_opt_in,
+  crm.sms_opt_in,
+  
+  -- Geographic Information
+  bm.last_location.country AS last_visit_country,
+  bm.last_location.region AS last_visit_region,
+  bm.last_location.city AS last_visit_city,
+  bm.last_location.continent AS last_visit_continent,
+  bm.most_common_country,
+  bm.most_common_city,
+  
+  -- Device Information
+  bm.last_device.device_category AS last_device_type,
+  bm.last_device.mobile_brand_name AS last_device_brand,
+  bm.last_device.mobile_model_name AS last_device_model,
+  bm.last_device.operating_system AS last_device_os,
+  bm.last_device.browser AS last_device_browser,
+  bm.most_used_device_type,
+  bm.most_used_browser,
+  
+  -- ============================================
+  -- TRAFFIC SOURCE & ATTRIBUTION
+  -- ============================================
+  
+  -- First Touch Attribution
+  bm.first_traffic_source.source AS first_visit_source,
+  bm.first_traffic_source.medium AS first_visit_medium,
+  bm.first_traffic_source.manual_campaign_name AS first_visit_campaign,
+  bm.first_traffic_source.gclid AS first_visit_gclid,
+  
+  -- Last Touch Attribution  
+  bm.last_traffic_source.source AS last_visit_source,
+  bm.last_traffic_source.medium AS last_visit_medium,
+  bm.last_traffic_source.manual_campaign_name AS last_visit_campaign,
+  bm.last_traffic_source.gclid AS last_visit_gclid,
+  
+  -- Most Common Traffic Pattern
+  bm.most_common_traffic_source,
+  
+  -- ============================================
+  -- BEHAVIORAL CHARACTERISTICS
+  -- ============================================
+  
+  -- Visit Behavior
+  bm.total_sessions,
+  bm.total_active_days,
+  bm.total_engagement_time_seconds,
+  SAFE_DIVIDE(bm.total_engagement_time_seconds, bm.total_sessions) AS avg_engagement_time_per_session,
+  bm.unique_pages_viewed,
+  SAFE_DIVIDE(bm.unique_pages_viewed, bm.total_sessions) AS avg_pages_per_session,
+  
+  -- Visit Recency & Frequency
+  DATE(TIMESTAMP_MICROS(bm.first_visit_timestamp)) AS first_visit_date,
+  DATE(TIMESTAMP_MICROS(bm.last_visit_timestamp)) AS last_visit_date,
+  bm.days_since_last_visit,
+  bm.avg_days_between_visits,
+  
+  -- Purchase Behavior
+  COALESCE(bm.total_purchase_count, 0) AS total_purchases,
+  COALESCE(bm.total_purchase_days, 0) AS total_purchase_days,
+  COALESCE(bm.total_purchase_revenue, 0) AS total_revenue,
+  COALESCE(bm.avg_order_value, 0) AS average_order_value,
+  bm.is_repeat_customer,
+  DATE(TIMESTAMP_MICROS(bm.first_purchase_timestamp)) AS first_purchase_date,
+  DATE(TIMESTAMP_MICROS(bm.last_purchase_timestamp)) AS last_purchase_date,
+  
+  -- Add to Cart Behavior
+  COALESCE(bm.add_to_cart_count, 0) AS add_to_cart_count,
+  COALESCE(bm.add_to_cart_days, 0) AS add_to_cart_days,
+  
+  -- Conversion Metrics
+  SAFE_DIVIDE(bm.total_purchase_count, NULLIF(bm.total_sessions, 0)) AS purchase_conversion_rate,
+  SAFE_DIVIDE(bm.add_to_cart_count, NULLIF(bm.total_sessions, 0)) AS cart_add_rate,
+  SAFE_DIVIDE(bm.total_purchase_count, NULLIF(bm.add_to_cart_count, 0)) AS cart_to_purchase_rate,
+  
+  -- ============================================
+  -- PRODUCT & CONTENT PREFERENCES
+  -- ============================================
+  
+  -- Browsing Preferences
+  bm.recent_viewed_items,
+  bm.top_viewed_categories,
+  
+  -- Purchase Preferences
+  bm.recent_purchased_items,
+  bm.top_purchased_categories,
+  bm.avg_product_price_purchased,
+  
+  -- Page Preferences
+  bm.top_visited_pages,
+  bm.top_landing_pages,
+  
+  -- ============================================
+  -- VALUE SEGMENTATION (RFM)
+  -- ============================================
+  
+  -- RFM Metrics
+  rfm.recency_days,
+  rfm.frequency,
+  rfm.monetary,
+  
+  -- RFM Scores
+  rfm.recency_score,
+  rfm.frequency_score,
+  rfm.monetary_score,
+  rfm.rfm_score,
+  rfm.rfm_score_avg,
+  
+  -- RFM Segments
+  rfm.rfm_segment,
+  rfm.rfm_segment_description,
+  rfm.customer_value_tier,
+  
+  -- ============================================
+  -- LIFECYCLE STAGE
+  -- ============================================
+  
+  rfm.lifecycle_stage,
+  CASE rfm.lifecycle_stage
+    WHEN 'new' THEN 'Recently acquired customer with first purchase'
+    WHEN 'growing' THEN 'Developing customer relationship with repeat purchases'
+    WHEN 'active_high_value' THEN 'Highly engaged and frequent purchaser'
+    WHEN 'at_risk' THEN 'Previously active customer showing signs of disengagement'
+    WHEN 'dormant' THEN 'Inactive customer who hasn\'t purchased recently'
+    WHEN 'churned' THEN 'Lost customer with no activity for over a year'
+    ELSE 'Lifecycle stage undefined'
+  END AS lifecycle_stage_description,
+  
+  -- ============================================
+  -- PRICE SENSITIVITY
+  -- ============================================
+  
+  rfm.price_sensitivity,
+  CASE rfm.price_sensitivity
+    WHEN 'high_sensitivity' THEN 'Very price conscious, prefers lower-priced items'
+    WHEN 'medium_sensitivity' THEN 'Moderately price conscious, balanced purchasing'
+    WHEN 'low_sensitivity' THEN 'Less price conscious, willing to pay premium'
+    ELSE 'Price sensitivity unknown'
+  END AS price_sensitivity_description,
+  
+  -- ============================================
+  -- RECOMMENDED ACTIONS
+  -- ============================================
+  
+  -- Generate personalized recommendations based on segment
+  CASE rfm.rfm_segment
+    WHEN 'champions' THEN 'Reward, upsell premium products, ask for reviews, engage as brand advocates'
+    WHEN 'loyal_customers' THEN 'Upsell, recommend complementary products, loyalty program benefits'
+    WHEN 'potential_loyalists' THEN 'Offer membership/loyalty programs, recommend popular products'
+    WHEN 'new_customers' THEN 'Provide onboarding support, product education, build engagement'
+    WHEN 'promising' THEN 'Offer time-limited promotions, recommend based on browsing history'
+    WHEN 'need_attention' THEN 'Send personalized offers, re-engage with targeted campaigns'
+    WHEN 'about_to_sleep' THEN 'Share valuable content, send win-back campaigns'
+    WHEN 'at_risk' THEN 'Send personalized reconnection campaigns, special offers'
+    WHEN 'cannot_lose_them' THEN 'Priority win-back campaigns, VIP treatment, exclusive offers'
+    WHEN 'hibernating' THEN 'Re-engage with surveys, special promotions, new product launches'
+    WHEN 'lost' THEN 'Aggressive win-back campaigns, deep discounts, find out why they left'
+    ELSE 'Standard engagement strategy'
+  END AS recommended_marketing_action,
+  
+  -- ============================================
+  -- DATA QUALITY & METADATA
+  -- ============================================
+  
+  -- Profile Completeness Score (0-100)
+  CAST(
+    (
+      (CASE WHEN crm.email IS NOT NULL THEN 10 ELSE 0 END) +
+      (CASE WHEN crm.customer_name IS NOT NULL THEN 10 ELSE 0 END) +
+      (CASE WHEN bm.total_purchase_count > 0 THEN 20 ELSE 0 END) +
+      (CASE WHEN bm.total_sessions >= 5 THEN 15 ELSE CAST(bm.total_sessions * 3 AS INT64) END) +
+      (CASE WHEN rfm.rfm_segment IS NOT NULL THEN 20 ELSE 0 END) +
+      (CASE WHEN bm.last_location.country IS NOT NULL THEN 10 ELSE 0 END) +
+      (CASE WHEN bm.last_device.device_category IS NOT NULL THEN 5 ELSE 0 END) +
+      (CASE WHEN ARRAY_LENGTH(bm.top_visited_pages) > 0 THEN 10 ELSE 0 END)
+    ) AS INT64
+  ) AS profile_completeness_score,
+  
+  -- Last Updated Timestamp
+  CURRENT_TIMESTAMP() AS profile_last_updated_timestamp,
+  
+  -- Data Sources Used
+  STRUCT(
+    TRUE AS ga4_data_available,
+    crm.crm_user_id IS NOT NULL AS crm_data_available,
+    rfm.rfm_segment IS NOT NULL AS rfm_analysis_available
+  ) AS data_sources
+
+FROM user_base ub
+LEFT JOIN crm_enrichment crm 
+  ON ub.user_pseudo_id = crm.user_pseudo_id
+LEFT JOIN ${ref('int_user_behavior_metrics')} bm 
+  ON ub.unified_user_id = bm.unified_user_id
+LEFT JOIN ${ref('int_user_rfm_analysis')} rfm 
+  ON ub.unified_user_id = rfm.unified_user_id
+
+WHERE 
+  -- Only include users with meaningful activity
+  (bm.total_sessions >= 1 OR crm.crm_user_id IS NOT NULL)
