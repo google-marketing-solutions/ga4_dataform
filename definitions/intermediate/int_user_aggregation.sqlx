@@ -1,0 +1,85 @@
+/**
+ * Copyright 2024 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+config {
+  type: "table",
+  schema: constants.INTERMEDIATE_DATASET,
+  description: "User aggregation table with unified user ID that combines user_id and user_pseudo_id",
+  bigquery: {
+    clusterBy: ["unified_user_id"]
+  }
+}
+
+-- Aggregate user data with unified user ID
+-- This creates a consistent user identifier by coalescing user_id with user_pseudo_id
+WITH user_base AS (
+  SELECT
+    user_pseudo_id,
+    user_id,
+    user_key,
+    event_timestamp,
+    event_date,
+    event_name,
+    device,
+    geo,
+    traffic_source,
+    collected_traffic_source,
+    last_non_direct_traffic_source,
+    page_location,
+    page_title,
+    ecommerce,
+    items,
+    ga_session_id,
+    ga_session_key,
+    engagement_time_msec
+  FROM ${ref('event')}
+  WHERE event_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 365 DAY)
+),
+user_unified AS (
+  SELECT
+    -- Create unified user ID by prioritizing logged-in user_id over anonymous user_pseudo_id
+    COALESCE(
+      LAST_VALUE(user_id IGNORE NULLS) OVER (
+        PARTITION BY user_pseudo_id 
+        ORDER BY event_timestamp 
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ),
+      user_pseudo_id
+    ) AS unified_user_id,
+    user_pseudo_id,
+    user_id,
+    user_key,
+    event_timestamp,
+    event_date,
+    event_name,
+    device,
+    geo,
+    traffic_source,
+    collected_traffic_source,
+    last_non_direct_traffic_source,
+    page_location,
+    page_title,
+    ecommerce,
+    items,
+    ga_session_id,
+    ga_session_key,
+    engagement_time_msec
+  FROM user_base
+)
+
+SELECT
+  *
+FROM user_unified

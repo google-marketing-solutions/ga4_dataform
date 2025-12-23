@@ -1,0 +1,317 @@
+/**
+ * Copyright 2024 Google LLC
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+config {
+  type: "table",
+  schema: constants.INTERMEDIATE_DATASET,
+  description: "User behavior metrics including purchases, add to cart, browsing patterns, and product preferences",
+  bigquery: {
+    clusterBy: ["unified_user_id"]
+  }
+}
+
+WITH user_events AS (
+  SELECT
+    unified_user_id,
+    user_pseudo_id,
+    event_timestamp,
+    event_date,
+    event_name,
+    page_location,
+    page_title,
+    ecommerce,
+    items,
+    device,
+    geo,
+    collected_traffic_source,
+    last_non_direct_traffic_source,
+    ga_session_id,
+    engagement_time_msec
+  FROM ${ref('int_user_aggregation')}
+),
+-- Calculate purchase behavior
+purchase_metrics AS (
+  SELECT
+    unified_user_id,
+    COUNT(DISTINCT CASE WHEN event_name = 'purchase' THEN ga_session_id END) AS total_purchase_count,
+    COUNT(DISTINCT CASE WHEN event_name = 'purchase' THEN event_date END) AS total_purchase_days,
+    SUM(CASE WHEN event_name = 'purchase' THEN ecommerce.purchase_revenue ELSE 0 END) AS total_purchase_revenue,
+    AVG(CASE WHEN event_name = 'purchase' THEN ecommerce.purchase_revenue END) AS avg_order_value,
+    MAX(CASE WHEN event_name = 'purchase' THEN event_timestamp END) AS last_purchase_timestamp,
+    MIN(CASE WHEN event_name = 'purchase' THEN event_timestamp END) AS first_purchase_timestamp,
+    -- Repurchase indicator
+    CASE 
+      WHEN COUNT(DISTINCT CASE WHEN event_name = 'purchase' THEN event_date END) > 1 THEN TRUE 
+      ELSE FALSE 
+    END AS is_repeat_customer
+  FROM user_events
+  GROUP BY unified_user_id
+),
+-- Calculate add to cart behavior
+cart_metrics AS (
+  SELECT
+    unified_user_id,
+    COUNT(DISTINCT CASE WHEN event_name = 'add_to_cart' THEN ga_session_id END) AS add_to_cart_count,
+    COUNT(DISTINCT CASE WHEN event_name = 'add_to_cart' THEN event_date END) AS add_to_cart_days
+  FROM user_events
+  GROUP BY unified_user_id
+),
+-- Calculate browsing behavior and product preferences
+browsing_metrics AS (
+  SELECT
+    unified_user_id,
+    COUNT(DISTINCT ga_session_id) AS total_sessions,
+    COUNT(DISTINCT event_date) AS total_active_days,
+    COUNT(DISTINCT CASE WHEN event_name = 'page_view' THEN page_location END) AS unique_pages_viewed,
+    SUM(engagement_time_msec) / 1000 AS total_engagement_time_seconds,
+    -- Most viewed products (from view_item events)
+    ARRAY_AGG(
+      STRUCT(
+        item.item_id,
+        item.item_name,
+        item.item_category,
+        item.item_brand
+      ) 
+      IGNORE NULLS 
+      ORDER BY event_timestamp DESC 
+      LIMIT 10
+    ) AS recent_viewed_items,
+    -- Most frequently viewed product categories
+    APPROX_TOP_COUNT(item.item_category, 5) AS top_viewed_categories
+  FROM user_events
+  LEFT JOIN UNNEST(items) AS item
+  WHERE event_name IN ('view_item', 'page_view')
+  GROUP BY unified_user_id
+),
+-- Calculate purchased products
+purchase_products AS (
+  SELECT
+    unified_user_id,
+    -- Most purchased products
+    ARRAY_AGG(
+      STRUCT(
+        item.item_id,
+        item.item_name,
+        item.item_category,
+        item.item_brand,
+        item.price
+      ) 
+      IGNORE NULLS 
+      ORDER BY event_timestamp DESC 
+      LIMIT 10
+    ) AS recent_purchased_items,
+    -- Most frequently purchased categories
+    APPROX_TOP_COUNT(item.item_category, 5) AS top_purchased_categories,
+    -- Average product price purchased
+    AVG(item.price) AS avg_product_price_purchased
+  FROM user_events
+  LEFT JOIN UNNEST(items) AS item
+  WHERE event_name = 'purchase'
+  GROUP BY unified_user_id
+),
+-- Calculate most visited pages
+page_views_agg AS (
+  SELECT
+    unified_user_id,
+    page_location,
+    page_title,
+    COUNT(*) AS page_view_count
+  FROM user_events
+  WHERE event_name = 'page_view' AND page_location IS NOT NULL
+  GROUP BY unified_user_id, page_location, page_title
+),
+landing_pages_agg AS (
+  SELECT
+    unified_user_id,
+    landing_page,
+    landing_page_title,
+    COUNT(*) AS landing_count
+  FROM (
+    SELECT DISTINCT
+      unified_user_id,
+      ga_session_id,
+      FIRST_VALUE(page_location) OVER (
+        PARTITION BY unified_user_id, ga_session_id 
+        ORDER BY event_timestamp ASC
+      ) AS landing_page,
+      FIRST_VALUE(page_title) OVER (
+        PARTITION BY unified_user_id, ga_session_id 
+        ORDER BY event_timestamp ASC
+      ) AS landing_page_title
+    FROM user_events
+    WHERE page_location IS NOT NULL
+  )
+  GROUP BY unified_user_id, landing_page, landing_page_title
+),
+page_metrics AS (
+  SELECT
+    pv.unified_user_id,
+    -- Top 10 most visited pages
+    ARRAY_AGG(
+      STRUCT(
+        pv.page_location,
+        pv.page_title
+      ) 
+      IGNORE NULLS 
+      ORDER BY pv.page_view_count DESC 
+      LIMIT 10
+    ) AS top_visited_pages,
+    -- Top 10 landing pages
+    ARRAY_AGG(
+      STRUCT(
+        lp.landing_page,
+        lp.landing_page_title
+      ) 
+      IGNORE NULLS 
+      ORDER BY lp.landing_count DESC 
+      LIMIT 10
+    ) AS top_landing_pages
+  FROM page_views_agg pv
+  LEFT JOIN landing_pages_agg lp ON pv.unified_user_id = lp.unified_user_id
+  GROUP BY pv.unified_user_id
+),
+-- Traffic source analysis
+traffic_metrics AS (
+  SELECT
+    unified_user_id,
+    -- First traffic source
+    ARRAY_AGG(
+      collected_traffic_source 
+      ORDER BY event_timestamp ASC 
+      LIMIT 1
+    )[SAFE_OFFSET(0)] AS first_traffic_source,
+    -- Last traffic source
+    ARRAY_AGG(
+      collected_traffic_source 
+      ORDER BY event_timestamp DESC 
+      LIMIT 1
+    )[SAFE_OFFSET(0)] AS last_traffic_source,
+    -- Most common traffic source
+    APPROX_TOP_COUNT(
+      CONCAT(
+        COALESCE(collected_traffic_source.source, '(direct)'), 
+        ' / ', 
+        COALESCE(collected_traffic_source.medium, '(none)')
+      ), 
+      1
+    )[SAFE_OFFSET(0)].value AS most_common_traffic_source
+  FROM user_events
+  GROUP BY unified_user_id
+),
+-- Device and geographic metrics
+device_geo_metrics AS (
+  SELECT
+    unified_user_id,
+    -- Last device used
+    ARRAY_AGG(
+      STRUCT(
+        device.category AS device_category,
+        device.mobile_brand_name,
+        device.mobile_model_name,
+        device.operating_system,
+        device.web_info.browser
+      )
+      ORDER BY event_timestamp DESC 
+      LIMIT 1
+    )[SAFE_OFFSET(0)] AS last_device,
+    -- Most frequently used device type
+    APPROX_TOP_COUNT(device.category, 1)[SAFE_OFFSET(0)].value AS most_used_device_type,
+    -- Most frequently used browser
+    APPROX_TOP_COUNT(device.web_info.browser, 1)[SAFE_OFFSET(0)].value AS most_used_browser,
+    -- Last geographic location
+    ARRAY_AGG(
+      STRUCT(
+        geo.country,
+        geo.region,
+        geo.city,
+        geo.continent
+      )
+      ORDER BY event_timestamp DESC 
+      LIMIT 1
+    )[SAFE_OFFSET(0)] AS last_location,
+    -- Most common country
+    APPROX_TOP_COUNT(geo.country, 1)[SAFE_OFFSET(0)].value AS most_common_country,
+    -- Most common city
+    APPROX_TOP_COUNT(geo.city, 1)[SAFE_OFFSET(0)].value AS most_common_city
+  FROM user_events
+  GROUP BY unified_user_id
+),
+-- Visit frequency and recency metrics
+visit_metrics AS (
+  SELECT
+    unified_user_id,
+    MIN(event_timestamp) AS first_visit_timestamp,
+    MAX(event_timestamp) AS last_visit_timestamp,
+    -- Days since last visit
+    DATE_DIFF(CURRENT_DATE(), DATE(TIMESTAMP_MICROS(MAX(event_timestamp))), DAY) AS days_since_last_visit,
+    -- Average days between visits
+    CASE 
+      WHEN COUNT(DISTINCT event_date) > 1 THEN
+        DATE_DIFF(
+          DATE(TIMESTAMP_MICROS(MAX(event_timestamp))), 
+          DATE(TIMESTAMP_MICROS(MIN(event_timestamp))), 
+          DAY
+        ) / NULLIF(COUNT(DISTINCT event_date) - 1, 0)
+      ELSE NULL
+    END AS avg_days_between_visits
+  FROM user_events
+  GROUP BY unified_user_id
+)
+
+-- Combine all metrics
+SELECT
+  pm.unified_user_id,
+  pm.total_purchase_count,
+  pm.total_purchase_days,
+  pm.total_purchase_revenue,
+  pm.avg_order_value,
+  pm.last_purchase_timestamp,
+  pm.first_purchase_timestamp,
+  pm.is_repeat_customer,
+  cm.add_to_cart_count,
+  cm.add_to_cart_days,
+  bm.total_sessions,
+  bm.total_active_days,
+  bm.unique_pages_viewed,
+  bm.total_engagement_time_seconds,
+  bm.recent_viewed_items,
+  bm.top_viewed_categories,
+  pp.recent_purchased_items,
+  pp.top_purchased_categories,
+  pp.avg_product_price_purchased,
+  pgm.top_visited_pages,
+  pgm.top_landing_pages,
+  tm.first_traffic_source,
+  tm.last_traffic_source,
+  tm.most_common_traffic_source,
+  dgm.last_device,
+  dgm.most_used_device_type,
+  dgm.most_used_browser,
+  dgm.last_location,
+  dgm.most_common_country,
+  dgm.most_common_city,
+  vm.first_visit_timestamp,
+  vm.last_visit_timestamp,
+  vm.days_since_last_visit,
+  vm.avg_days_between_visits
+FROM purchase_metrics pm
+LEFT JOIN cart_metrics cm ON pm.unified_user_id = cm.unified_user_id
+LEFT JOIN browsing_metrics bm ON pm.unified_user_id = bm.unified_user_id
+LEFT JOIN purchase_products pp ON pm.unified_user_id = pp.unified_user_id
+LEFT JOIN page_metrics pgm ON pm.unified_user_id = pgm.unified_user_id
+LEFT JOIN traffic_metrics tm ON pm.unified_user_id = tm.unified_user_id
+LEFT JOIN device_geo_metrics dgm ON pm.unified_user_id = dgm.unified_user_id
+LEFT JOIN visit_metrics vm ON pm.unified_user_id = vm.unified_user_id
